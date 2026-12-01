@@ -1,0 +1,166 @@
+import time
+from typing import Optional
+
+import discord
+from discord.ext import commands
+
+from core import embeds
+
+
+# Custom status emojis. Upload the 3 PNGs from the ping_emojis folder to your server,
+# then paste each emoji here as "<:name:id>" (type \:ping_fast: in Discord to copy it).
+# While a value is None, small text bars are used instead (no upload needed).
+PING_EMOJIS = {
+    "fast": None,   # e.g. "<:ping_fast:123456789012345678>"
+    "okay": None,   # e.g. "<:ping_okay:123456789012345678>"
+    "slow": None,   # e.g. "<:ping_slow:123456789012345678>"
+}
+_FALLBACK = {"fast": "▰▰▰", "okay": "▰▰▱", "slow": "▰▱▱"}
+
+
+def latency_icon(ms: int) -> str:
+    level = "fast" if ms < 150 else "okay" if ms < 300 else "slow"
+    return PING_EMOJIS[level] or _FALLBACK[level]
+
+
+def fmt_uptime(seconds: float) -> str:
+    seconds = int(seconds)
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h or d:
+        parts.append(f"{h}h")
+    parts.append(f"{m}m")
+    if not d:
+        parts.append(f"{s}s")
+    return " ".join(parts)
+
+
+class Utility(commands.Cog):
+    emoji = "🧰"
+    desc = "Say, embeds, info commands"
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.started = time.time()
+
+    def mentions_for(self, member):
+        p = member.guild_permissions
+        return discord.AllowedMentions(everyone=p.mention_everyone, roles=p.mention_everyone, users=True)
+
+    @commands.hybrid_command(name="say")
+    @commands.has_permissions(manage_messages=True)
+    async def say(self, ctx, *, text: str):
+        """Make the bot say something (your message is deleted)"""
+        am = self.mentions_for(ctx.author)
+        if ctx.interaction:
+            await ctx.interaction.response.send_message("✅ Sent!", ephemeral=True)
+            await ctx.channel.send(text, allowed_mentions=am)
+        else:
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                pass
+            await ctx.channel.send(text, allowed_mentions=am)
+
+    @commands.hybrid_command(name="embedsay", aliases=["esay"])
+    @commands.has_permissions(manage_messages=True)
+    async def embedsay(self, ctx, *, text: str):
+        """Send an embed: 'Title | description' (title optional)"""
+        title, _, desc = text.partition("|")
+        if not desc:
+            title, desc = None, text
+        e = embeds.make(self.bot, ctx.guild, desc.strip(), title.strip() if title else None)
+        if ctx.interaction:
+            await ctx.interaction.response.send_message("✅ Sent!", ephemeral=True)
+            await ctx.channel.send(embed=e)
+        else:
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                pass
+            await ctx.channel.send(embed=e)
+
+    async def _db_ping(self):
+        """Round-trip to the bot database in ms, or None if it can't be measured."""
+        for attr in ("db", "database", "conn", "connection"):
+            db = getattr(self.bot, attr, None)
+            if db is None or not hasattr(db, "execute"):
+                continue
+            try:
+                start = time.perf_counter()
+                cur = await db.execute("SELECT 1")
+                if hasattr(cur, "fetchone"):
+                    await cur.fetchone()
+                return round((time.perf_counter() - start) * 1000)
+            except Exception:
+                continue
+        return None
+
+    @commands.hybrid_command(name="ping")
+    async def ping(self, ctx):
+        """Check the bot's latency"""
+        gateway = round(self.bot.latency * 1000)
+
+        start = time.perf_counter()
+        msg = await ctx.send("Calculating latencies...")
+        response = round((time.perf_counter() - start) * 1000)
+
+        db = await self._db_ping()
+
+        lines = [
+            "## Pulse",
+            f"> **Gateway** {latency_icon(gateway)} `{gateway}ms`",
+            f"> **Response** {latency_icon(response)} `{response}ms`",
+        ]
+        if db is not None:
+            lines.append(f"> **Database** {latency_icon(db)} `{db}ms`")
+        lines.append(f"> **Uptime** `{fmt_uptime(time.time() - self.started)}`")
+        lines.append(f"> **Servers** `{len(self.bot.guilds)}`")
+        lines.append(f"-# {latency_icon(0)} fast · {latency_icon(200)} okay · {latency_icon(500)} slow")
+
+        e = embeds.make(self.bot, ctx.guild, "\n".join(lines))
+        e.set_thumbnail(url=self.bot.user.display_avatar.url)
+        await msg.edit(content=None, embed=e)
+
+    @commands.hybrid_command(name="avatar")
+    async def avatar(self, ctx, member: Optional[discord.Member] = None):
+        """Show someone's avatar"""
+        member = member or ctx.author
+        e = embeds.make(self.bot, ctx.guild, title=f"{member.display_name}'s avatar")
+        e.set_image(url=member.display_avatar.url)
+        await ctx.send(embed=e)
+
+    @commands.hybrid_command(name="userinfo")
+    async def userinfo(self, ctx, member: Optional[discord.Member] = None):
+        """Show info about a member"""
+        m = member or ctx.author
+        roles = [r.mention for r in reversed(m.roles) if not r.is_default()][:15]
+        e = embeds.make(self.bot, ctx.guild, title=str(m))
+        e.set_thumbnail(url=m.display_avatar.url)
+        e.add_field(name="ID", value=m.id)
+        e.add_field(name="Created", value=discord.utils.format_dt(m.created_at, "R"))
+        e.add_field(name="Joined", value=discord.utils.format_dt(m.joined_at, "R") if m.joined_at else "?")
+        e.add_field(name=f"Roles ({len(roles)})", value=" ".join(roles) or "None", inline=False)
+        await ctx.send(embed=e)
+
+    @commands.hybrid_command(name="serverinfo")
+    async def serverinfo(self, ctx):
+        """Show info about this server"""
+        g = ctx.guild
+        e = embeds.make(self.bot, g, title=g.name)
+        if g.icon:
+            e.set_thumbnail(url=g.icon.url)
+        e.add_field(name="Owner", value=f"<@{g.owner_id}>")
+        e.add_field(name="Members", value=g.member_count)
+        e.add_field(name="Channels", value=len(g.channels))
+        e.add_field(name="Roles", value=len(g.roles))
+        e.add_field(name="Created", value=discord.utils.format_dt(g.created_at, "R"))
+        await ctx.send(embed=e)
+
+
+async def setup(bot):
+    await bot.add_cog(Utility(bot))
